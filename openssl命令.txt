@@ -1,0 +1,3 @@
+openssl rsa -pubin -in api/public.pem -outform DER 2>/dev/null | openssl dgst -sha256 -binary | openssl base64
+# 上面命令对 RSA；EC 公钥可直接：
+openssl pkey -pubin -in api/public.pem -outform DER | openssl dgst -sha256 -binary | openssl base64

@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>ECDH(HKDF) + AES-GCM Demo (Front: WebCrypto, Back: PHP)</title>
+  <style>
+    body { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; padding: 20px; }
+    textarea, input { width: 100%; padding: 8px; margin: 6px 0; }
+    button { padding: 8px 12px; margin-right: 8px; }
+    .row { margin: 12px 0; }
+    .mono { white-space: pre-wrap; word-break: break-all; background: #fafafa; padding: 8px; border: 1px solid #eee; }
+  </style>
+</head>
+<body>
+  <h2>前端 ECDH (P-256) + HKDF-SHA256 + AES-256-GCM → 后端 PHP 解密</h2>
+
+  <div class="row">
+    <button id="btnInit">1) 获取服务器公钥 + 生成客户端密钥</button>
+  </div>
+
+  <div class="row">
+    <label>明文（前端加密 → 发给后端）</label>
+    <textarea id="plaintext" rows="4">你好，后端！这是一段机密消息。</textarea>
+    <button id="btnSend">2) 加密并发送</button>
+  </div>
+
+  <div class="row">
+    <strong>服务器响应：</strong>
+    <div id="serverResp" class="mono"></div>
+  </div>
+
+<script>
+(async () => {
+  // 工具
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  const toB64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+  const fromB64 = (b64) => Uint8Array.from(atob(b64), c => c.charCodeAt(0)).buffer;
+
+  function pemToArrayBuffer(pem) {
+    const b64 = pem.replace(/-----.*?-----/g, "").replace(/\s+/g, "");
+    return fromB64(b64);
+  }
+  function arrayBufferToPemSpki(buf) {
+    const b64 = toB64(buf);
+    const body = b64.match(/.{1,64}/g).join("\n");
+    return `-----BEGIN PUBLIC KEY-----\n${body}\n-----END PUBLIC KEY-----\n`;
+  }
+
+  // 全局状态
+  let serverPubKey = null;      // CryptoKey (spki imported)
+  let clientKeyPair = null;     // {publicKey, privateKey}
+  let aesKey = null;            // CryptoKey (AES-GCM 256)
+
+  // 1) 初始化：取服务器公钥 + 生成客户端密钥 + 导出客户端公钥
+  async function init() {
+    // 1.1 获取服务器 SPKI PEM
+    const res = await fetch('./api/server-key.php');
+    const { serverSpkiPem } = await res.json();
+
+    // 1.2 导入服务器公钥
+    const spkiBuf = pemToArrayBuffer(serverSpkiPem);
+    serverPubKey = await crypto.subtle.importKey(
+      'spki', spkiBuf,
+      { name: 'ECDH', namedCurve: 'P-256' },
+      true, []
+    );
+
+    // 1.3 生成客户端 ECDH 密钥对
+    clientKeyPair = await crypto.subtle.generateKey(
+      { name: 'ECDH', namedCurve: 'P-256' },
+      true, ['deriveBits']
+    );
+
+    // 1.4 ECDH 导出共享秘密 Z（256 bit）
+    const sharedBits = await crypto.subtle.deriveBits(
+      { name: 'ECDH', public: serverPubKey },
+      clientKeyPair.privateKey,
+      256
+    );
+    const Z = new Uint8Array(sharedBits); // 32 bytes
+
+    // 1.5 HKDF 派生 AES-256-GCM key
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    const info = enc.encode('demo-frontend-php-aesgcm');
+    const baseKey = await crypto.subtle.importKey('raw', Z, 'HKDF', false, ['deriveKey']);
+    aesKey = await crypto.subtle.deriveKey(
+      { name: 'HKDF', hash: 'SHA-256', salt, info },
+      baseKey,
+      { name: 'AES-GCM', length: 256 },
+      false, ['encrypt', 'decrypt']
+    );
+
+    // 把这个 salt 缓存起来，后续加密要和后端对齐（本 demo：初始化时固定盐）
+    window.__hkdfSalt = salt;
+
+    document.getElementById('serverResp').textContent =
+      '初始化完成：\n- 已获取服务器公钥\n- 已生成客户端密钥\n- 已派生 AES-256-GCM 会话密钥\n- HKDF salt(base64): ' + toB64(salt.buffer);
+  }
+
+  // 2) 加密并发送
+  async function send() {
+    if (!serverPubKey || !clientKeyPair || !aesKey) {
+      alert('请先点击“初始化”');
+      return;
+    }
+    const pt = enc.encode(document.getElementById('plaintext').value);
+
+    // 2.1 AES-GCM 加密（注意：WebCrypto 的返回值末尾自带 16B tag）
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ctWithTag = await crypto.subtle.encrypt(
+      { name: 'AES-GCM', iv, tagLength: 128 }, aesKey, pt
+    );
+    const ctBuf = new Uint8Array(ctWithTag);
+
+    // 分离 tag（后端 OpenSSL 需要单独的 tag）
+    const tagLen = 16;
+    const tag = ctBuf.slice(ctBuf.length - tagLen);
+    const ciphertext = ctBuf.slice(0, ctBuf.length - tagLen);
+
+    // 2.2 导出客户端公钥 SPKI PEM（发给后端用于 ECDH）
+    const clientPubSpki = await crypto.subtle.exportKey('spki', clientKeyPair.publicKey);
+    const clientPubSpkiPem = arrayBufferToPemSpki(clientPubSpki);
+
+    // 2.3 发送到后端
+    const payload = {
+      clientPubSpkiPem,
+      iv_b64: toB64(iv.buffer),
+      salt_b64: toB64(window.__hkdfSalt.buffer), // 和初始化时的一样
+      ciphertext_b64: toB64(ciphertext.buffer),
+      tag_b64: toB64(tag.buffer),
+      info: 'demo-frontend-php-aesgcm'
+    };
+
+    const resp = await fetch('./api/api.php', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify(payload)
+    });
+    const data = await resp.json();
+    document.getElementById('serverResp').textContent =
+      '服务器响应：\n' + JSON.stringify(data, null, 2);
+  }
+
+  document.getElementById('btnInit').addEventListener('click', init);
+  document.getElementById('btnSend').addEventListener('click', send);
+})();
+</script>
+</body>
+</html>

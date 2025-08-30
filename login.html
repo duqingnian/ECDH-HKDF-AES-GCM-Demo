@@ -1,0 +1,222 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <title>Login Demo — ECDH + HKDF + AES-GCM (HTML+JS & PHP)</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, Roboto, Helvetica, Arial, "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif; max-width: 800px; margin: 40px auto; padding: 0 16px; }
+    label { display: block; margin: 10px 0 4px; }
+    input[type=text], input[type=password] { width: 100%; padding: 10px; font-size: 14px; }
+    button { padding: 10px 14px; margin-top: 12px; }
+    pre { background: #f7f7f8; padding: 12px; white-space: pre-wrap; word-break: break-all; border: 1px solid #eee; }
+    .row { margin: 16px 0; }
+    .ok { color: #0a7a2f; }
+    .err { color: #b00020; }
+    .muted { color: #666; font-size: 12px; }
+  </style>
+</head>
+<body>
+<h2>安全登录演示（ECDH + HKDF + AES-GCM）</h2>
+
+<form id="loginForm">
+  <label>账号</label>
+  <input id="username" type="text" value="admin" autocomplete="username" />
+  <label>密码</label>
+  <input id="password" type="password" value="123456" autocomplete="current-password" />
+  <button type="submit">登录</button>
+</form>
+
+<div class="row">
+  <button id="btnUserInfo" style="display:none;">获取该 UID 的账号信息</button>
+</div>
+
+<div class="row">
+  <strong>结果：</strong>
+  <pre id="out"></pre>
+</div>
+
+<script>
+(async () => {
+  // ===== 工具 & 编解码 =====
+  const enc = new TextEncoder();
+  const dec = new TextDecoder();
+
+  const b64e = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf)));
+  const b64d = (s) => Uint8Array.from(atob(s), c => c.charCodeAt(0)).buffer;
+
+  function pemToDer(pem) {
+    const b64 = pem.replace(/-----.*?-----/g, "").replace(/\s+/g, "");
+    return b64d(b64);
+  }
+  function derToPemSpki(der) {
+    const b64 = b64e(der);
+    const body = b64.match(/.{1,64}/g).join("\n");
+    return `-----BEGIN PUBLIC KEY-----\n${body}\n-----END PUBLIC KEY-----\n`;
+  }
+  async function sha256Base64(buf) {
+    const h = await crypto.subtle.digest("SHA-256", buf);
+    return b64e(h);
+  }
+  function nowTs10() { return Math.floor(Date.now() / 1000); }
+  function randBytes(n) { const u = new Uint8Array(n); crypto.getRandomValues(u); return u; }
+
+  // ===== 全局状态（每个请求会新建密钥）=====
+  let serverPubPem = null;       // 服务器 SPKI PEM
+  let serverSpkiSha256 = null;   // 服务器公钥指纹（服务器返回）
+  const SERVER_PIN = "";         // 可选：若你想做公钥 Pin，把 base64 指纹填在这里，若不为空则强制比对
+
+  async function fetchServerPubKey() {
+    const res = await fetch("./api/login.php?action=pubkey");
+    const j = await res.json();
+    if (!j.ok) throw new Error(j.error || "get pubkey failed");
+    serverPubPem = j.serverSpkiPem;
+    serverSpkiSha256 = j.serverSpkiSha256;
+
+    // 可选 Pin：若你在部署后手动把指纹写入 SERVER_PIN，这里会强制校验
+    if (SERVER_PIN) {
+      const sha = await sha256Base64(pemToDer(serverPubPem));
+      if (sha !== SERVER_PIN) throw new Error("Server public key pin mismatch");
+    }
+  }
+
+  async function deriveSessionKey(action, clientKeyPair, serverCryptoKey, saltBytes, aadObj) {
+    // ECDH -> Z
+    const Zbits = await crypto.subtle.deriveBits(
+      { name: "ECDH", public: serverCryptoKey },
+      clientKeyPair.privateKey,
+      256
+    );
+    // HKDF 派生 AES-256-GCM
+    const info = enc.encode(`demo-${action}-v1`);
+    const hk = await crypto.subtle.importKey("raw", Zbits, "HKDF", false, ["deriveKey"]);
+    const aesKey = await crypto.subtle.deriveKey(
+      { name: "HKDF", hash: "SHA-256", salt: saltBytes, info },
+      hk,
+      { name: "AES-GCM", length: 256 },
+      false,
+      ["encrypt", "decrypt"]
+    );
+    // 组装 AAD（字节）
+    const aadJson = JSON.stringify(aadObj);
+    return { aesKey, aadBytes: enc.encode(aadJson), aadJson };
+  }
+
+  async function importServerKey() {
+    const spkiDer = pemToDer(serverPubPem);
+    return crypto.subtle.importKey(
+      "spki",
+      spkiDer,
+      { name: "ECDH", namedCurve: "P-256" },
+      true,
+      []
+    );
+  }
+  async function exportClientPubSpki(keyPair) {
+    const spki = await crypto.subtle.exportKey("spki", keyPair.publicKey);
+    return derToPemSpki(spki);
+  }
+
+  async function secureRequest(action, plaintextObj) {
+    if (!serverPubPem) await fetchServerPubKey();
+    const serverKey = await importServerKey();
+
+    // 每次请求都生成新的客户端密钥、随机 salt & iv & nonce
+    const cli = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveBits"]);
+    const salt = randBytes(16);
+    const iv   = randBytes(12);
+    const nonce = b64e(randBytes(12));
+
+    const ts = nowTs10();
+    const aadObj = {
+      action, ts, nonce,
+      method: "POST", path: "./api/login.php", origin: location.origin,
+      srvFpr: serverSpkiSha256
+      // 也可追加 cliFpr（但要多导出一次 DER 再算 hash）
+    };
+    const { aesKey, aadBytes, aadJson } = await deriveSessionKey(action, cli, serverKey, salt, aadObj);
+
+    const pt = enc.encode(JSON.stringify(plaintextObj));
+    const ctWithTag = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData: aadBytes, tagLength: 128 }, aesKey, pt);
+    const full = new Uint8Array(ctWithTag);
+    const tag = full.slice(full.length - 16);
+    const ct  = full.slice(0, full.length - 16);
+
+    const clientPubSpkiPem = await exportClientPubSpki(cli);
+    const payload = {
+      action,
+      clientPubSpkiPem,
+      salt_b64: b64e(salt),
+      iv_b64: b64e(iv),
+      aad_b64: b64e(aadBytes),
+      ciphertext_b64: b64e(ct),
+      tag_b64: b64e(tag)
+    };
+
+    // 发给后端
+    const resp = await fetch("./api/login.php", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload)
+    });
+    const data = await resp.json();
+    if (!data.ok) return data; // 直接返回错误对象
+
+    // 如有加密回包，前端解密
+    if (data.reply_ciphertext_b64) {
+      const r_iv  = new Uint8Array(b64d(data.reply_iv_b64));
+      const r_tag = new Uint8Array(b64d(data.reply_tag_b64));
+      const r_ct  = new Uint8Array(b64d(data.reply_ciphertext_b64));
+      const r_full = new Uint8Array(r_ct.length + r_tag.length);
+      r_full.set(r_ct, 0); r_full.set(r_tag, r_ct.length);
+
+      // 回包也绑定相同 AAD（后端采用相同 aad）
+      const plainBuf = await crypto.subtle.decrypt({ name: "AES-GCM", iv: r_iv, additionalData: aadBytes, tagLength: 128 }, aesKey, r_full);
+      try { data.reply_plain = JSON.parse(dec.decode(plainBuf)); } catch { data.reply_plain = dec.decode(plainBuf); }
+    }
+    return data;
+  }
+
+  // ===== 绑定 UI =====
+  const out = document.getElementById("out");
+  const form = document.getElementById("loginForm");
+  const btnUserInfo = document.getElementById("btnUserInfo");
+  let currentUid = null;
+
+  form.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    out.textContent = "登录中…";
+    currentUid = null;
+    btnUserInfo.style.display = "none";
+
+    try {
+      const username = document.getElementById("username").value.trim();
+      const password = document.getElementById("password").value;
+
+      // 把账号密码与“当前10位时间戳”一并作为明文发送（加密通道内）
+      const res = await secureRequest("login", { username, password, ts: nowTs10() });
+
+      out.textContent = JSON.stringify(res, null, 2);
+      if (res.ok && res.reply_plain && res.reply_plain.uid) {
+        currentUid = res.reply_plain.uid;
+        btnUserInfo.style.display = "inline-block";
+      }
+    } catch (err) {
+      out.textContent = "错误：" + err.message;
+    }
+  });
+
+  btnUserInfo.addEventListener("click", async () => {
+    if (!currentUid) return;
+    out.textContent = "请求账号信息…";
+    try {
+      const res = await secureRequest("userinfo", { uid: currentUid, ts: nowTs10() });
+      out.textContent = JSON.stringify(res, null, 2);
+    } catch (err) {
+      out.textContent = "错误：" + err.message;
+    }
+  });
+
+})();
+</script>
+</body>
+</html>
